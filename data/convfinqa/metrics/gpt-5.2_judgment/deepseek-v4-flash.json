@@ -1,0 +1,22 @@
+{
+  "bench_name": "convfinqa",
+  "model_name": "deepseek-v4-flash",
+  "judge_model": "gpt-5.2_judgment",
+  "num_questions": 1488,
+  "num_scored": 1488,
+  "metrics": {
+    "accuracy": {
+      "value": 0.8864247311827957,
+      "ci_lower": 0.8702956989247311,
+      "ci_upper": 0.9025537634408602,
+      "ci_level": 0.95,
+      "std_error": 0.008239652543466536
+    }
+  },
+  "bootstrap": {
+    "num_iterations": 100000,
+    "seed": 42,
+    "method": "percentile"
+  },
+  "timestamp": "2026-07-03T07:15:50.699339Z"
+}

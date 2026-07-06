@@ -102,8 +102,13 @@ def get_answer(
     
     if output is API_ERROR_OUTPUT or output is None:
         return
-    
-    messages.append({"role": "assistant", "content": output})
+
+    assistant_content = {"answer": output.get("answer", "")}
+    if output.get("reasoning"):
+        assistant_content["reasoning"] = output["reasoning"]
+    if output.get("finish_reason") is not None:
+        assistant_content["finish_reason"] = output["finish_reason"]
+    messages.append({"role": "assistant", "content": assistant_content})
 
     try:
         encoding = tiktoken.encoding_for_model("gpt-4o")
@@ -120,6 +125,9 @@ def get_answer(
         "metadata": {
             "token_len": token_len,
             "timestamp": time.time(),
+            "inference_params": output.get("inference_params"),
+            "finish_reason": output.get("finish_reason"),
+            "native_finish_reason": output.get("native_finish_reason"),
         },
     }
 

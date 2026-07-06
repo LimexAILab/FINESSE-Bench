@@ -1,0 +1,22 @@
+{
+  "bench_name": "convfinqa",
+  "model_name": "claude-opus-4.8",
+  "judge_model": "gpt-5.2_judgment",
+  "num_questions": 1488,
+  "num_scored": 1488,
+  "metrics": {
+    "accuracy": {
+      "value": 0.9099462365591398,
+      "ci_lower": 0.8951612903225806,
+      "ci_upper": 0.9240591397849462,
+      "ci_level": 0.95,
+      "std_error": 0.007413062012837477
+    }
+  },
+  "bootstrap": {
+    "num_iterations": 100000,
+    "seed": 42,
+    "method": "percentile"
+  },
+  "timestamp": "2026-06-05T07:10:20.390541Z"
+}

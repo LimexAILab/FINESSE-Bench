@@ -1,12 +1,49 @@
 """Completion API client with config management and environment variable support."""
 
+import json
 import os
 import re
+import time
+from copy import deepcopy
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yaml
 from dotenv import load_dotenv
+
+# Model config keys that are not sent to the inference API.
+NON_INFERENCE_KEYS = frozenset({
+    "endpoints",
+    "api_type",
+    "parallel",
+    "sys_prompt",
+    "prompt_prefix",
+    "prompt_suffix",
+    "model",
+    "api_dict",
+    "messages",
+    "tools",
+})
+
+# OpenAI-compatible top-level sampling parameters.
+OPENAI_TOP_LEVEL_KEYS = (
+    "temperature",
+    "top_p",
+    "max_tokens",
+    "presence_penalty",
+    "frequency_penalty",
+    "seed",
+    "stop",
+    "logit_bias",
+    "n",
+)
+
+# Provider-specific parameters passed via extra_body (vLLM, OpenRouter passthrough).
+EXTRA_BODY_SAMPLING_KEYS = (
+    "top_k",
+    "repetition_penalty",
+    "min_p",
+)
 
 # Load .env from project root or utils directory
 env_files = [
@@ -95,6 +132,99 @@ def make_config(config_file: str) -> Dict:
         config = yaml.load(f, Loader=yaml.SafeLoader)
     
     return substitute_env_vars(config)
+
+
+def is_openrouter_backend(api_dict: Optional[Dict]) -> bool:
+    """Return True when the endpoint targets OpenRouter."""
+    if not api_dict:
+        return False
+    api_base = (api_dict.get("api_base") or "").lower()
+    return "openrouter.ai" in api_base
+
+
+def extract_inference_settings(settings: Dict) -> Dict[str, Any]:
+    """Return inference-related parameters from a model config block."""
+    inference: Dict[str, Any] = {}
+    for key, value in settings.items():
+        if key in NON_INFERENCE_KEYS:
+            continue
+        if key == "reasoning" and isinstance(value, dict):
+            inference[key] = deepcopy(value)
+        else:
+            inference[key] = value
+    return inference
+
+
+def _build_reasoning_payload(reasoning: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize reasoning config from YAML into an API payload."""
+    payload: Dict[str, Any] = {}
+    for key in ("effort", "exclude", "max_tokens", "enabled", "summary"):
+        if key in reasoning and reasoning[key] is not None:
+            payload[key] = reasoning[key]
+    return payload
+
+
+def build_completion_kwargs(
+    model: str,
+    messages: List[Dict],
+    settings: Dict,
+    api_dict: Optional[Dict] = None,
+    tools: Optional[List] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Build OpenAI client kwargs and a resolved-params audit dict from model settings."""
+    inference = extract_inference_settings(settings)
+    is_openrouter = is_openrouter_backend(api_dict)
+
+    completion_kwargs: Dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+    }
+    extra_body: Dict[str, Any] = {}
+    resolved: Dict[str, Any] = {
+        "backend": "openrouter" if is_openrouter else "vllm",
+        "model": model,
+    }
+
+    for key in OPENAI_TOP_LEVEL_KEYS:
+        if key in inference:
+            completion_kwargs[key] = inference[key]
+            resolved[key] = inference[key]
+
+    for key in EXTRA_BODY_SAMPLING_KEYS:
+        if key in inference:
+            extra_body[key] = inference[key]
+            resolved[key] = inference[key]
+
+    reasoning = inference.get("reasoning")
+    if isinstance(reasoning, dict):
+        reasoning_payload = _build_reasoning_payload(reasoning)
+        if reasoning_payload:
+            resolved["reasoning"] = deepcopy(reasoning_payload)
+
+            if is_openrouter:
+                extra_body["reasoning"] = reasoning_payload
+            else:
+                effort = reasoning_payload.get("effort")
+                if effort is not None:
+                    completion_kwargs["reasoning_effort"] = effort
+                    resolved["reasoning_effort"] = effort
+                    extra_body.setdefault("chat_template_kwargs", {})["enable_thinking"] = (
+                        effort not in ("none",)
+                    )
+                if "chat_template_kwargs" in extra_body:
+                    resolved["chat_template_kwargs"] = extra_body["chat_template_kwargs"]
+                if "exclude" in reasoning_payload:
+                    resolved["reasoning_exclude_requested"] = reasoning_payload["exclude"]
+                    resolved["reasoning_exclude_supported"] = False
+
+    if extra_body:
+        completion_kwargs["extra_body"] = extra_body
+        resolved["extra_body"] = deepcopy(extra_body)
+
+    if tools:
+        completion_kwargs["tools"] = tools
+
+    return completion_kwargs, resolved
 
 
 def extract_output(completion):
@@ -241,29 +371,25 @@ def chat_completion_openai(model, messages, temperature, max_tokens, api_dict=No
         
     if api_dict and "model_name" in api_dict:
         model = api_dict["model_name"]
+
+    settings = dict(kwargs)
+    settings.setdefault("temperature", temperature)
+    settings.setdefault("max_tokens", max_tokens)
+    completion_kwargs, resolved_params = build_completion_kwargs(
+        model=model,
+        messages=messages,
+        settings=settings,
+        api_dict=api_dict,
+        tools=tools,
+    )
     
     output = API_ERROR_OUTPUT
     for _ in range(API_MAX_RETRY):
         try:
-            # Build completion kwargs
-            completion_kwargs = {
-                "model": model,
-                "messages": messages,
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-            }
-            
-            # Add tools if provided
-            if tools:
-                completion_kwargs["tools"] = tools
-            
             completion = client.chat.completions.create(**completion_kwargs)
-            # with open("/workspace/hayrapetyan/completions.jsonl", "a") as f:
-            #     import json
-            #     f.write(json.dumps(completion.to_dict()) + "\n")
             output = extract_output(completion)
+            output["inference_params"] = resolved_params
             if tools:
-                # Add completion object for tool call extraction
                 output["completion"] = completion
             break
         except openai.RateLimitError as e:
@@ -272,7 +398,7 @@ def chat_completion_openai(model, messages, temperature, max_tokens, api_dict=No
         except openai.BadRequestError as e:
             print(messages)
             print(type(e), e)
-        except KeyError:
+        except KeyError as e:
             print(type(e), e)
             break
     
